@@ -38,7 +38,7 @@ $exe = '.\.claude\preview\pdf\backend\PDFComplier.exe'
 
 ## 提速与配置
 
-- 打开书稿后由前端调用 `POST /api/preload` 预热文档类与宏包；`timings[].preloaded`、`preload_ready` 可确认是否生效。
+- 打开书稿后由前端调用 `POST /api/preload` 预热文档类与宏包；`timings[].preloaded`、`preload_ready` 可确认是否生效。111 页、13 块书稿单块重编实测服务端 1.13–1.18 秒。
 - 日常增量编译目标 3 秒内，超过 6 秒先查冷启动、导言区改动、跨块引用或机器负载。
 - `FLORIA_PRELOAD` 默认 2（0–3，0 禁用）；`FLORIA_MAX_WORKERS` 默认逻辑核数减一、上限 16；`FLORIA_WORKER_MIB` 默认 768。
 - 修改大纲、宏包、图或交叉引用会级联重建；缓存日志在 `<书稿>/.build/compile-history.jsonl`。

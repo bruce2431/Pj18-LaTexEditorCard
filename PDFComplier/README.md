@@ -4,7 +4,7 @@ Windows 单文件 Rust 编译服务，同时服务 PDF 卡与编译日志卡。�
 
 ## 编译效率
 
-PHYSIC 第四章单块增量重编、预加载就绪后连续 10 次：XeLaTeX 0.41–0.49 s，xdvipdfmx 0.60–0.63 s，服务端 1.13–1.18 s（首轮 1.80 s），请求至读到结果中位 1.47 s（含 350 ms 轮询）。日常增量编译目标 3 秒内，超过 6 秒按冷启动、改导言区或跨块引用排查。
+111 页、13 块书稿单块增量重编、预加载就绪后连续 10 次：XeLaTeX 0.41–0.49 s，xdvipdfmx 0.60–0.63 s，服务端 1.13–1.18 s（首轮 1.80 s），请求至读到结果中位 1.47 s（含 350 ms 轮询）。日常增量编译目标 3 秒内，超过 6 秒按冷启动、改导言区或跨块引用排查。
 
 提速来源：按章切块、未变块复用、并行编译、页码与目录预测、TikZ 图元缓存、Rust 合并，以及打开书稿时用 `/api/preload` 提前加载文档类与宏包。
 
@@ -41,3 +41,7 @@ $exe = '.\.claude\preview\pdf\backend\PDFComplier.exe'
 .\PDFComplier\build.ps1 -Offline -Integration -Install
 .\PDFComplier\benchmark.ps1 -Runs 10 -OpenSeconds 7
 ```
+
+## 许可
+
+MIT License，见 [LICENSE](LICENSE)。
