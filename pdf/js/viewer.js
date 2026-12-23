@@ -256,6 +256,8 @@
     } catch (e) { /* 状态取不到：只当没 PDF */ }
     if (mySeq !== openSeq) return;
     if (info && info.exists) {
+      // 只预加载可识别的文档类和宏包，不编正文，不更新成品。
+      F.post('api/preload', { book: name }).catch(() => {});
       S.pdfMtime = info.mtime || 0;         // 轮询据此判「外部编译产出新 PDF」
       const initPg = wantPg || readSavedPage(name);
       await loadPdf(true, initPg || false);
@@ -280,6 +282,7 @@
   async function pollOnce() {
     if (!S.book || S.busy || polling || document.hidden) return;
     const book = S.book;
+    const knownMtime = S.pdfMtime;
     polling = true;
     try {
       let info = null;
@@ -287,7 +290,7 @@
         const books = await F.api('api/books');
         info = (books.find(b => b.name === book) || {}).pdf || null;
       } catch (e) { return; }
-      if (S.book !== book || S.busy || !info || !info.exists) return;
+      if (S.book !== book || S.busy || S.pdfMtime !== knownMtime || !info || !info.exists) return;
       if (info.mtime && info.mtime !== S.pdfMtime) {
         S.pdfMtime = info.mtime;
         await loadPdf(false, true);           // 外部编译产出新 PDF → 换新，停在当前页

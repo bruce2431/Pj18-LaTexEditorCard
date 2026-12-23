@@ -1,0 +1,25 @@
+[package]
+name = "pdf-complier"
+version = "2.0.0"
+edition = "2024"
+
+[[bin]]
+name = "PDFComplier"
+path = "src/main.rs"
+
+[dependencies]
+tiny_http = "0.12"
+percent-encoding = "2.3"
+md-5 = "0.11"
+lopdf = { version = "0.47", default-features = false, features = ["rayon"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+rayon = "1.12"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = true

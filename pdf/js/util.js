@@ -37,7 +37,7 @@
      每次请求（门票随网关进程存亡，网关重启/换进程即丢），而浏览器里那条 cookie 还在 —— 丢票后 API
      一律回 401 {"error":"unauthorized"}，表现为「查询失败：unauthorized」，只能重开文件（宿主重挂帧）才恢复。
      这里在 401 时自己补票：同源的 /gateway/backend 会重新签发并 Set-Cookie，随后原请求重试一次。
-     单开（直起 server.py / file://）没有 /backend/ 前缀 → bpLabel() 为空，完全不介入。 */
+     单开（直起 PDFComplier.exe / file://）没有 /backend/ 前缀 → bpLabel() 为空，完全不介入。 */
   let ticketP = null;
   function bpLabel() {
     const p = (window.location && window.location.pathname) || '';

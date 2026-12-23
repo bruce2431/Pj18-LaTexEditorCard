@@ -8,10 +8,13 @@
   const S = F.state;
 
   const isOpen = () => !$('toc-drawer').classList.contains('hidden');
+  // 每次「打开抽屉」把高亮章节滚进视野一次；翻页触发的 mark 不滚，免得列表跟着抖。
+  let scrollPending = false;
 
   function act(on) {
     $('toc-drawer').classList.toggle('hidden', !on);
     $('toc-toggle').classList.toggle('on', on);   // 入口在顶栏，常驻；开着时只是变「按下」态
+    scrollPending = !!on;
     if (on) render();
   }
 
@@ -62,6 +65,14 @@
       if (p && p <= cur && (!best || p >= +best.dataset.page)) best = r;
     });
     if (best) best.classList.add('on');
+    if (scrollPending) {
+      scrollPending = false;
+      const body = $('toc-body');
+      if (!best) { body.scrollTop = 0; return; }     // 当前页在首个书签之前：回到列表顶
+      // 居中放进抽屉视野（抽屉本身是滚动容器，不用 scrollIntoView 以免连页面一起动）
+      const br = body.getBoundingClientRect(), rr = best.getBoundingClientRect();
+      body.scrollTop = Math.max(0, body.scrollTop + (rr.top - br.top) - (body.clientHeight - rr.height) / 2);
+    }
   }
 
   F.toc = { act, render, mark, isOpen };

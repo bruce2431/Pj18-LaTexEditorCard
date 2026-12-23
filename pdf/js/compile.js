@@ -1,7 +1,10 @@
 /* Floria LaTeX v2 — 编译控制（从 viewer.js 拆出，2026-10-26）
    职责：编译五态（按钮文案）、发起 /api/compile、成功后重载 PDF。
    失败时：桥接态切到独立的「编译日志」卡；单开态只 toast（本页不再维护日志面板）。
-   模型：mode='fast' 快速分章；mode='full' 明确整本模式（reason_code 说明原因，不再叫「回落」）。 */
+   模型：mode='fast' 快速分章；mode='full' 明确整本模式（reason_code 说明原因，不再叫「回落」）。
+
+   2026-12-17：POST /api/compile 带 async:true，只受理不等待；结果靠 /api/history
+   轮询账本（网关代理对响应约 10s 超时，长连接会被掐断且拿不到结果）。 */
 (function () {
   'use strict';
   const F = window.Floria;
@@ -54,21 +57,20 @@
     b.disabled = st === 'busy';
   }
 
-  /* ---- 编译态自愈（2026-10-26 iPad 卡在「编译中…」定案）----
-     iPad/手机切后台时 Safari 会挂起页面，这条长请求可能**永不返回**也无异常，
-     S.busy 就永久为 true、按钮永远停在「编译中…」。这里在编译期间轮询
-     服务端状态（/api/history 自带 compile 快照，毫秒级）：连续两次看到服务端
-     已 idle 就认为那次请求的响应丢了，主动收尾并重载 PDF。 */
+  /* ---- 结果轮询（异步受理）----
+     每 350ms 查一次 /api/history：服务端 compile 状态回到 idle 且账本最新一条
+     ts 不早于本次受理时刻，才算本轮结束。后台标签页不查，回前台立刻补一次。 */
   let pollTimer = null;
   let pollTick = null;
   let tryId = 0;
+  const POLL_MS = 350;
+  const WAIT_MAX_MS = 600000;
 
   function stopPoll() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     pollTick = null;
   }
 
-  // 回前台立刻查一次（iPad 后台期间定时器被冻结，恢复后可能迟迟不触发）
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) {
       if (S.busy) F.toast('编译在后台继续，回到本页会自动刷新');
@@ -81,59 +83,45 @@
   // busy 为 null = 查不到（网络/网关抖动），调用方不断言、继续等。
   async function serverState() {
     try {
-      const d = await F.api('api/history?book=' + encodeURIComponent(S.book));
-      if (!d) return { busy: null, rec: null };
-      return { busy: !!(d.compile && d.compile.status === 'busy'),
+      const d = await F.api('api/history?limit=1&book=' + encodeURIComponent(S.book));
+      if (!d) return { busy: null, rec: null, startedAt: null };
+      // 编译锁按书稿独立：先看本书是否在 books 表里，老后端无表时退回全局 status
+      const cp = d.compile || {};
+      return { busy: !!(cp.books ? cp.books[S.book] : cp.status === 'busy'),
+               startedAt: (d.compile && d.compile.started_at) || null,
                rec: (d.records && d.records[0]) || null };
     } catch (e) {
-      return { busy: null, rec: null };
+      return { busy: null, rec: null, startedAt: null };
     }
   }
 
-  function refreshMtime() {
-    F.api('api/books').then(list => {
-      const b = (Array.isArray(list) ? list : []).find(x => x.name === S.book);
-      if (b && b.pdf && b.pdf.mtime) S.pdfMtime = b.pdf.mtime;
-    }).catch(() => {});
-  }
-
-  // 请求丢了（iPad 挂起 / 网关超时）但服务端已经跑完：按账本最后一条判定成败，
-  // 别一律当成功——否则编译失败也会显示「编译完成」。
-  async function recover(id) {
-    if (id !== tryId) return;
-    const st = await serverState();
-    if (id !== tryId) return;
+  function startPoll(id, acceptedTs) {
     stopPoll();
-    tryId++;
-    S.busy = false;
-    const rec = st.rec;
-    if (rec && rec.ok === false) {
-      fail(rec);
-      return;
-    }
-    setState('ok');
-    F.toast('编译已在后台结束，正在刷新 PDF…');
-    refreshMtime();
-    F.viewer.loadPdf(false, true);
-    F.viewer.emitState();
-  }
-
-  function startPoll(id) {
-    stopPoll();
-    let idle = 0;
-    const tick = async () => {
-      if (id !== tryId) { stopPoll(); return; }
-      if (document.hidden) return;      // 后台先不查，回前台立刻补
-      const st = await serverState();
-      if (id !== tryId) { stopPoll(); return; }
-      if (st.busy === false) {
-        if (++idle >= 2) recover(id);
-      } else {
-        idle = 0;
-      }
-    };
-    pollTick = tick;
-    pollTimer = setInterval(tick, 2500);
+    return new Promise(function (resolve) {
+      let done = false;
+      const deadline = Date.now() + WAIT_MAX_MS;
+      const finish = function (v) {
+        if (done) return;
+        done = true;
+        stopPoll();
+        resolve(v);
+      };
+      const tick = async function () {
+        if (id !== tryId) return finish({ aborted: true });
+        if (document.hidden) return;            // 后台先不查，回前台立刻补
+        if (Date.now() > deadline) return finish({ error: '等待编译结果超时' });
+        const st = await serverState();
+        if (id !== tryId) return finish({ aborted: true });
+        if (st.busy === null) return;           // 查不到，继续等
+        if (st.busy) return;                    // 还在编
+        const rec = st.rec;
+        if (!rec || (rec.ts || 0) < acceptedTs) return;   // 本轮记录尚未落地
+        finish({ ok: rec.ok === true, rec: rec });
+      };
+      pollTick = tick;
+      pollTimer = setInterval(tick, POLL_MS);
+      tick();
+    });
   }
 
   // 编译失败 → 切到独立的「编译日志」卡（宿主顶栏随之落到日志 tab）。
@@ -163,48 +151,67 @@
       marks: [],
     });
     const myId = ++tryId;
-    startPoll(myId);
     let r;
     try {
-      r = await F.post('api/compile', { book: S.book });
+      r = await F.post('api/compile', { book: S.book, async: true });
     } catch (e) {
-      r = { ok: false, error: e.message || String(e), log: '' };
+      r = { ok: false, error: e.message || String(e) };
     }
-    if (myId !== tryId) return;         // 已被轮询自愈接管（响应迟到的旧请求）
-    const elapsed = r.time != null ? r.time : 0;
+    if (myId !== tryId) return;
 
-    if (!r.ok) {
-      // 「这里显示又会退了」（2026-10-26 iPad）：POST 报错/超时返回时，服务端可能
-      // 还在编译。先问一句，仍在跑就**保持编译态继续轮询**，别把按钮拨回失败。
+    let acceptedTs = 0;
+    if (r && r.ok && r.accepted) {
+      acceptedTs = r.ts || 0;
+    } else {
+      // 受理失败：若服务端其实正在编（409/网关抖动），接上轮询等它结束
       const st = await serverState();
       if (myId !== tryId) return;
       if (st.busy) {
-        F.toast('编译仍在后台进行，完成后自动刷新');
-        return;                          // S.busy 仍为 true，poll 继续
-      }
-      if (st.rec && st.rec.ok === true) {   // 其实成功了，只是响应丢了
-        r = { ok: true, mode: st.rec.mode, reason: st.rec.reason };
+        acceptedTs = st.startedAt || (Date.now() / 1000 - 1);
+      } else if (st.rec && st.rec.ts) {
+        acceptedTs = st.rec.ts;           // 受理撞上刚结束的编译：认账本该条结果
+      } else {
+        S.busy = false;
+        fail(r);
+        return;
       }
     }
 
-    stopPoll();
-    S.busy = false;
-    if (r.ok) {
-      S.pdfMtime = r.mtime || Date.now();
-      setState('ok');
-      const btn = $('v-compile');
-      if (r.mode === 'full') {
-        const why = r.reason || r.reason_code || '快速路径不适用';
-        F.toast('整本编译完成（' + why + '，' + elapsed + 's）');
-        if (btn) btn.title = '本次整本模式原因：' + why;
-      } else {
-        F.toast('编译完成（' + elapsed + 's）');
-        if (btn) btn.title = '本机重新编译这篇论文';
-      }
-      await F.viewer.loadPdf(false, true);   // 保持当前页码/缩放
-      F.viewer.emitState();
+    const res = await startPoll(myId, acceptedTs);
+    if (!res || res.aborted) return;
+    if (!res.ok) {
+      S.busy = false;
+      fail(res.rec || { error: res.error || '编译失败' });
+      return;
+    }
+    const rec = res.rec || {};
+    const elapsed = rec.elapsed != null ? rec.elapsed : 0;
+    // 轮询比较的是文件修改时间，必须与 /api/books 的值一致。
+    // 兼容没有在账本中提供 mtime 的旧后端。
+    if (rec.mtime) {
+      S.pdfMtime = rec.mtime;
     } else {
-      fail(r);
+      try {
+        const books = await F.api('api/books');
+        const pdf = (books.find(b => b.name === S.book) || {}).pdf;
+        if (pdf && pdf.mtime) S.pdfMtime = pdf.mtime;
+      } catch (e) { /* 下次轮询可重新获取实际时间 */ }
+    }
+    setState('ok');
+    const btn = $('v-compile');
+    if (rec.mode === 'full') {
+      const why = rec.reason || rec.reason_code || '快速路径不适用';
+      F.toast('整本编译完成（' + why + '，' + elapsed + 's）');
+      if (btn) btn.title = '本次整本模式原因：' + why;
+    } else {
+      F.toast('编译完成（' + elapsed + 's）');
+      if (btn) btn.title = '本机重新编译这篇论文';
+    }
+    try {
+      await F.viewer.loadPdf(false, true);   // 保持当前页码/缩放
+    } finally {
+      S.busy = false;
+      F.viewer.emitState();
     }
   }
 
