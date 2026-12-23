@@ -239,6 +239,30 @@ impl App {
             (false, "/api/read") => {
                 json!({"texName":tex,"text":read(dir.join(tex)),"images":b["images"],"pdf":b["pdf"]})
             }
+            (false, "/api/events") => return crate::events::stream(req, name, &dir),
+            #[cfg(windows)]
+            (false, "/api/render") => {
+                let path = dir.join("main.pdf");
+                let num = |key| get(key).parse::<u32>().unwrap_or(0);
+                if regular(&path)
+                    && let Some((data, hit)) = crate::render::page(
+                        path,
+                        get("v").parse().unwrap_or(0),
+                        (num("page"), num("w"), num("h")),
+                    )
+                {
+                    return req.respond(
+                        Response::from_data(data.to_vec())
+                            .with_header(header("Content-Type", "image/png"))
+                            .with_header(header("Cache-Control", "no-store"))
+                            .with_header(header(
+                                "X-Render-Cache",
+                                if hit { "hit" } else { "miss" },
+                            )),
+                    );
+                }
+                return error(req, 409, "page unavailable");
+            }
             (false, "/api/pdf") => return send_file(req, &dir.join("main.pdf")),
             (false, "/api/history") => {
                 let state = s.snapshot();

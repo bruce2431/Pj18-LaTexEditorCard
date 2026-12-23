@@ -195,8 +195,9 @@ impl Service {
         let ts = now();
         {
             let mut jobs = self.active.lock().unwrap();
-            if jobs.contains_key(book) {
-                return json!({"ok":false,"busy":true,"accepted":false,"status":"busy","error":"该书正在编译"});
+            if let Some(job) = jobs.get(book) {
+                return json!({"ok":false,"busy":true,"accepted":false,"status":"busy",
+                    "ts":job["started_at"],"error":"该书正在编译"});
             }
             jobs.insert(
                 book.into(),
@@ -207,8 +208,9 @@ impl Service {
         let svc = self.clone();
         let name = book.to_owned();
         let work = move || {
-            let res = svc.compile(&name);
+            let res = svc.compile(&name, ts);
             svc.active.lock().unwrap().remove(&name);
+            crate::events::finish(&name, &res["record"]);
             let _ = tx.send(res);
         };
         if async_mode || wait.is_some() {
@@ -235,7 +237,7 @@ impl Service {
         result.as_object_mut().map(|r| r.remove("record"));
         result
     }
-    fn compile(&self, name: &str) -> Value {
+    fn compile(&self, name: &str, started_at: f64) -> Value {
         let dir = self.root.join(name);
         let started = Instant::now();
         let lock = Lock::acquire(&dir);
@@ -299,6 +301,7 @@ impl Service {
             rec["reason_code"] = Value::Null;
             rec["reason"] = Value::Null;
         }
+        rec["started_at"] = json!(started_at);
         rec["ts"] = json!(now());
         rec["ok"] = json!(ok);
         rec["elapsed"] = json!(elapsed);

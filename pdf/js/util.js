@@ -89,7 +89,12 @@
       if (b && b.error === 'unauthorized' && await renewTicket()) r = await doFetch();
     }
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (!r.ok) {
+      const err = new Error(d.error || ('HTTP ' + r.status));
+      err.status = r.status;
+      err.detail = d;
+      throw err;
+    }
     return d;
   }
 

@@ -23,6 +23,13 @@ fn file(path: &Path, root: &Path, out: &mut String) {
     out.push_str(&format!("{name:?}=>Some(include_bytes!({full:?})),\n"));
 }
 fn main() {
+    if let Some(path) = env::var_os("PJ18_WINDOWS_LIB") {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            Path::new(&path).display()
+        );
+    }
+    println!("cargo:rerun-if-env-changed=PJ18_WINDOWS_LIB");
     // Only ship the two browser cards. Backend files and workspace data are never web resources.
     let root = Path::new("../.claude/preview");
     let mut code = "fn embedded(name:&str)->Option<&'static [u8]>{match name {\n".to_owned();

@@ -237,6 +237,7 @@
       if (wantPg && window.PdfView) PdfView.goTo(wantPg);
       return;
     }
+    stopWatch();
     const mySeq = ++openSeq;
     S.book = name;
     S.texName = '';
@@ -258,7 +259,7 @@
     if (info && info.exists) {
       // 只预加载可识别的文档类和宏包，不编正文，不更新成品。
       F.post('api/preload', { book: name }).catch(() => {});
-      S.pdfMtime = info.mtime || 0;         // 轮询据此判「外部编译产出新 PDF」
+      S.pdfMtime = info.mtime || 0;
       const initPg = wantPg || readSavedPage(name);
       await loadPdf(true, initPg || false);
       if (mySeq !== openSeq) return;
@@ -274,44 +275,39 @@
     startWatch();
   }
 
-  /* ---------------- 外部编译感知（A1） ----------------
-     会话里 AI 编译（不经前端）或手工编译 → 轮询 /api/books 比对 pdf.mtime，变了就重载。 */
-  const POLL_MS = 4000;
-  let watcher = null;
-  let polling = false;
-  async function pollOnce() {
-    if (!S.book || S.busy || polling || document.hidden) return;
+  let refreshing = null;
+  async function refreshExternal(mtime) {
+    if (!S.book || S.busy || refreshing === S.book || document.hidden) return;
     const book = S.book;
     const knownMtime = S.pdfMtime;
-    polling = true;
+    const generation = openSeq;
+    refreshing = book;
     try {
-      let info = null;
-      try {
-        const books = await F.api('api/books');
-        info = (books.find(b => b.name === book) || {}).pdf || null;
-      } catch (e) { return; }
-      if (S.book !== book || S.busy || S.pdfMtime !== knownMtime || !info || !info.exists) return;
-      if (info.mtime && info.mtime !== S.pdfMtime) {
-        S.pdfMtime = info.mtime;
+      if (!mtime) {
+        try {
+          const books = await F.api('api/books');
+          mtime = books.find(b => b.name === book)?.pdf?.mtime;
+        } catch (e) { return; }
+      }
+      if (generation !== openSeq || S.busy || S.pdfMtime !== knownMtime) return;
+      if (mtime && mtime !== S.pdfMtime) {
+        S.pdfMtime = mtime;
         await loadPdf(false, true);           // 外部编译产出新 PDF → 换新，停在当前页
-        if (S.book !== book) return;
+        if (generation !== openSeq) return;
         F.toast('检测到新编译的 PDF，已刷新');
         emitState();
       }
     } finally {
-      polling = false;
+      if (generation === openSeq) refreshing = null;
     }
   }
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && S.book && !S.busy) pollOnce();
+    if (!document.hidden && S.book && !S.busy) refreshExternal();
   });
   function startWatch() {
-    stopWatch();
-    if (!S.book) return;
-    watcher = setInterval(pollOnce, POLL_MS);
+    if (S.book) F.compile.watch(S.book, refreshExternal);
   }
-  function stopWatch() { if (watcher) { clearInterval(watcher); watcher = null; } }
-
+  function stopWatch() { refreshing = null; F.compile.stopWatch(); }
   function close() {
     openSeq++;
     stopWatch();

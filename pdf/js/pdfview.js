@@ -1,5 +1,5 @@
 /* ============================================================
- * pdfview.js — 自绘 PDF 查看器（pdf.js 渲染，Prism 风格）
+ * pdfview.js — 自绘 PDF 查看器（Rust 页面缓存与渲染，PDF.js 读取结构并提供回退）
  * 竖排页面 scroll-snap 上下翻页 + 缩放按钮 + 懒渲染
  * 依赖（index.html 先行加载）：lib/pdfjs/pdf.min.js（UMD → window.pdfjsLib）
  * ============================================================ */
@@ -20,6 +20,7 @@
 
   let doc = null;                 // pdf.js document
   let url = null;
+  let loading = null, firstRaster = null;
   let pages = [];                 // {el, canvas, links, rendered, rendering, task, w, h, dirty, visible}
   let zoom = null;                // null=fit
   let queue = [];                 // 渲染队列（串行）
@@ -149,6 +150,15 @@
     if (doc) { try { doc.destroy(); } catch (e) {} doc = null; }
   }
 
+  function cancelLoad() {
+    if (loading) {
+      if (loading.ahead) loading.ahead.cancel();
+      loading.destroy().catch(() => {});
+      loading = null;
+    }
+    if (firstRaster) { firstRaster.cancel(); firstRaster = null; }
+  }
+
   function buildPages(targetPg, mySeq) {
     const holder = $('pdf-pages');
     pages = [];
@@ -175,6 +185,7 @@
         pendingPage = 0;
         if (want > 1) scrollToPage(want, false);
         else boxStart();
+        enqueue(want);
         observePages();
       } else {
         // 卡片处于隐藏态（display:none）：暂存目标页，等切回可见由 ResizeObserver 补定位与缩放
@@ -197,7 +208,9 @@
   function observePages() {
     if (observer) observer.disconnect();
     pages.forEach(pg => { pg.visible = false; });
+    const generation = seq;
     observer = new IntersectionObserver(entries => {
+      if (generation !== seq || disposed) return;
       entries.forEach(en => {
         const n = +en.target.dataset.n;
         const pg = pages[n - 1];
@@ -219,14 +232,85 @@
     pump();
   }
 
+  // PDF.js supplies geometry, bookmarks and links. Rust owns rasterization
+  // and the reusable bitmaps. Keep a local fallback for unsupported pages.
+  function requestRaster(u, n, w, h) {
+    const controller = new AbortController();
+    const endpoint = new URL(u, location.href);
+    endpoint.pathname = endpoint.pathname.replace(/\/pdf$/, '/render');
+    for (const [k, v] of Object.entries({page: n, w, h}))
+      endpoint.searchParams.set(k, v);
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const promise = fetch(endpoint, {signal: controller.signal}).then(async r => {
+      if (!r.ok) throw Error('native render unavailable');
+      return r.blob();
+    }).catch(() => null).finally(() => clearTimeout(timer));
+    return { n, w, h, promise, cancel() { controller.abort(); } };
+  }
+
+  // A compiled page can be shown before the replacement PDF's outline and
+  // annotations are available. Only swap the page the reader is still viewing.
+  function preview(task, pg, hint, image) {
+    const active = () => loading === task && pg.canvas === hint && currentPage() === image.n;
+    image.promise = image.promise.then(async blob => {
+      if (!blob || !active()) return blob;
+      const bitmap = await createImageBitmap(blob);
+      try {
+        if (active()) {
+          const c = hint.cloneNode(false);
+          c.getContext('2d').drawImage(bitmap, 0, 0, c.width, c.height);
+          c.dataset.renderer = 'native';
+          if (pg.links) { pg.links.remove(); pg.links = null; }
+          hint.replaceWith(c);
+          pg.canvas = image.preview = c;
+        }
+      } finally { bitmap.close(); }
+      return blob;
+    }).catch(() => null);
+  }
+
+  function raster(page, ctx, viewport, canvas) {
+    const n = page.pageNumber;
+    let image = firstRaster;
+    firstRaster = null;
+    if (!image || image.n !== n || image.w !== canvas.width || image.h !== canvas.height) {
+      if (image) image.cancel();
+      image = requestRaster(url, n, canvas.width, canvas.height);
+    }
+    let fallback, canceled = false;
+    const promise = image.promise.then(async blob => {
+      if (canceled) return;
+      if (!blob) throw Error('native render unavailable');
+      if (image.preview) {
+        ctx.drawImage(image.preview, 0, 0);
+        canvas.dataset.renderer = 'native';
+        return;
+      }
+      const bitmap = await createImageBitmap(blob);
+      try {
+        if (!canceled) {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          canvas.dataset.renderer = 'native';
+        }
+      } finally { bitmap.close(); }
+    }).catch(() => {
+      if (canceled) return;
+      canvas.dataset.renderer = 'pdfjs';
+      fallback = page.render({canvasContext:ctx, viewport});
+      return fallback.promise;
+    });
+    return { promise, cancel() { canceled = true; image.cancel(); if (fallback) fallback.cancel(); } };
+  }
+
   function pump() {
     if (rendering || !queue.length || disposed || !doc) return;
     rendering = true;
     const n = queue.shift();
     const pg = pages[n - 1];
     const mySeq = seq;
+    pg.rendering = true; // reserve this page before getPage() yields to the observer
     doc.getPage(n).then(page => {
-      if (mySeq !== seq || disposed) { rendering = false; queue = []; return; }
+      if (mySeq !== seq || disposed) return;
       const base = page.getViewport({ scale: 1 });
       pg.w = base.width; pg.h = base.height;
       const s = scaleOf(base.width, base.height);
@@ -244,7 +328,7 @@
       canvas.width = Math.floor(viewport.width);
       canvas.height = Math.floor(viewport.height);
       const ctx = canvas.getContext('2d');
-      const task = page.render({ canvasContext: ctx, viewport });
+      const task = raster(page, ctx, viewport, canvas);
       pg.rendering = task;
       pg.task = task;
       return task.promise.then(() => {
@@ -254,12 +338,13 @@
         prunePages();
       });
     }).catch(err => {
-      if (mySeq === seq && !disposed && err && err.name !== 'RenderingCancelledException') {
+      if (mySeq !== seq || disposed) return;
+      pg.rendering = pg.task = null;
+      if (err && err.name !== 'RenderingCancelledException') {
         console.error('PDF 页渲染失败 p' + n + ':', err);
       }
     }).then(() => {
-      rendering = false;
-      if (mySeq === seq && !disposed) pump();
+      if (mySeq === seq && !disposed) { rendering = false; pump(); }
     });
   }
 
@@ -283,6 +368,7 @@
     if (keepPage && pages[cur - 1]) {
       scrollToPage(cur, false);
     }
+    if (hasLayout(box)) enqueue(cur);
     observePages();
     updateIndicator();
   }
@@ -560,7 +646,7 @@
     supported: !!pdfjsLib,
 
     // keep：
-    //   · true   = 编译/轮询重载——回到重载前所在页（页码须在 reset() 前取）
+    //   · true   = 编译/外部刷新后回到当前页
     //   · 正整数 = 显式指定初始页（如从 localStorage 恢复上次页码，或宿主 open{page}）
     //   · 其它   = 第 1 页
     load(u, cb, pick, keep) {
@@ -572,24 +658,49 @@
       }
       onPage = cb || onPage;
       onPick = pick || null;
-      reset();
+      cancelLoad();
+      const old = keep === true && pages[targetPg - 1];
+      if (!old) reset();
       bindPick();
       bindDraw();
       if (!pdfjsLib) return Promise.reject(new Error('pdf.js 未加载'));
       disposed = false;
-      url = u;
-      loadSavedZoom();
-      syncZoomUi();
-      const mySeq = seq;
+      // On recompile the old view remains interactive while PDF.js opens the
+      // replacement. Start the current page in parallel, using its last size.
+      const hint = old && old.rendered && old.canvas;
+      const ahead = hint && requestRaster(u, targetPg, hint.width, hint.height);
       const q = (u + (u.indexOf('?') >= 0 ? '&' : '?') + '_pv=' + Date.now());
-      return pdfjsLib.getDocument({ url: q, disableAutoFetch: false }).promise.then(d => {
-        if (mySeq !== seq || disposed) { try { d.destroy(); } catch (e) {} return; }
+      const task = loading = pdfjsLib.getDocument({ url: q, disableAutoFetch: false });
+      if (ahead) {
+        task.ahead = ahead;
+        preview(task, old, hint, ahead);
+      }
+      return task.promise.then(d => {
+        if (loading !== task || disposed) { d.destroy().catch(() => {}); return; }
+        task.ahead = null;
+        loading = null;
+        if (old) {
+          targetPg = currentPage();
+          if (ahead && ahead.preview === old.canvas) old.canvas = null;
+          else if (ahead) ahead.preview = null;
+          reset();
+        }
+        firstRaster = ahead || null;
+        url = u;
+        loadSavedZoom();
+        syncZoomUi();
         doc = d;
-        return buildPages(targetPg, mySeq);
+        return buildPages(targetPg, seq);
+      }, err => {
+        if (ahead) ahead.cancel();
+        if (loading !== task || disposed) return;
+        loading = null;
+        throw err;
       });
     },
 
     destroy() {
+      cancelLoad();
       disposed = true;
       if (roTimer) { clearTimeout(roTimer); roTimer = null; }
       if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }

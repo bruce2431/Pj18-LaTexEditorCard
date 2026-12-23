@@ -311,18 +311,8 @@ pub fn resume(
         *ready = size(s.dir.join(&s.relative).join("ready.flag")) > 0;
         pool.remove(i)
     };
-    if *ready && spec.jobs.len() <= 2 {
-        // Refill during the current TeX/PDF pass so short editing intervals can overlap loading.
-        schedule(
-            &spare.dir,
-            &Tools {
-                xe: spec.xelatex.clone(),
-                xdv: spec.xdvipdfmx.clone(),
-                mik: spec.is_miktex,
-            },
-            &job.wrapper_stripped,
-        );
-    }
+    // Build::run replenishes the pool after publishing. Starting another
+    // XeLaTeX here competes with both the current pass and xdvipdfmx.
     let mut run = || -> io::Result<bool> {
         let temp = spare.dir.join(&spare.relative);
         for ext in ["aux", "out", "toc"] {

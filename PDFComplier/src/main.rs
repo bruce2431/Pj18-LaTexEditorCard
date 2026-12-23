@@ -9,6 +9,7 @@ mod books;
 mod compile;
 mod diagrams;
 mod document;
+mod events;
 mod http;
 mod kit;
 mod lookup;
@@ -18,6 +19,8 @@ mod postchunk;
 mod prep;
 #[cfg(test)]
 mod regression;
+#[cfg(windows)]
+mod render;
 mod runner;
 mod seed;
 mod service;

@@ -1,6 +1,6 @@
 [package]
 name = "pdf-complier"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -24,3 +24,6 @@ opt-level = 3
 lto = false
 codegen-units = 16
 strip = true
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.58.0", features = ["Data_Pdf", "Storage_Streams", "Foundation", "Win32_System_WinRT"] }

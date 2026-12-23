@@ -1,6 +1,6 @@
 {
   "name": "pj18-preview",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Pj18 · LaTeX 论文预览。PDFComplier 为 PDF 卡和编译日志卡提供本地服务，宿主通过 file-open 打开书稿。",
   "backend": {
     "name": "Pj18 LaTeX 后端",

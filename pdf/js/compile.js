@@ -3,8 +3,7 @@
    失败时：桥接态切到独立的「编译日志」卡；单开态只 toast（本页不再维护日志面板）。
    模型：mode='fast' 快速分章；mode='full' 明确整本模式（reason_code 说明原因，不再叫「回落」）。
 
-   2026-12-17：POST /api/compile 带 async:true，只受理不等待；结果靠 /api/history
-   轮询账本（网关代理对响应约 10s 超时，长连接会被掐断且拿不到结果）。 */
+   编译完成由服务端 SSE 推送。 */
 (function () {
   'use strict';
   const F = window.Floria;
@@ -57,28 +56,88 @@
     b.disabled = st === 'busy';
   }
 
-  /* ---- 结果轮询（异步受理）----
-     每 350ms 查一次 /api/history：服务端 compile 状态回到 idle 且账本最新一条
-     ts 不早于本次受理时刻，才算本轮结束。后台标签页不查，回前台立刻补一次。 */
-  let pollTimer = null;
-  let pollTick = null;
-  let tryId = 0;
-  const POLL_MS = 350;
-  const WAIT_MAX_MS = 600000;
-
-  function stopPoll() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    pollTick = null;
+  let tryId = 0, channel = null, latest = null, pending = null;
+  let disconnected = true, watchdog = null, retry = null;
+  function stopWatch() {
+    ++tryId;
+    if (pending) pending.finish({aborted:true});
+    clearTimeout(watchdog);
+    clearTimeout(retry);
+    disconnected = true;
+    stopClock();
+    if (channel) channel.close();
+    channel = latest = null;
+    S.busy = false;
   }
-
-  document.addEventListener('visibilitychange', function () {
-    if (document.hidden) {
-      if (S.busy) F.toast('编译在后台继续，回到本页会自动刷新');
-      return;
+  function accept(rec) {
+    if (!rec || !rec.ts) return;
+    if (!latest || latest.ts <= rec.ts) latest = rec;
+    if (pending && (latest.started_at || latest.ts) >= pending.ts)
+      pending.finish({ok: latest.ok === true, rec: latest});
+  }
+  function watch(book, refresh) {
+    // No history or books requests on a healthy connection. Also recover if
+    // the proxy delivers the first event and silently buffers later messages.
+    function offline() {
+      if (S.book !== book) return;
+      disconnected = true;
+      if (pending) pending.recover();
+      else if (!S.busy) refresh();
+      clearTimeout(watchdog);
+      watchdog = setTimeout(offline, 4000);
     }
-    if (pollTick) pollTick();
+    if (!window.EventSource) { offline(); return; }
+    clearTimeout(watchdog);
+    watchdog = setTimeout(offline, 6500);
+    const source = channel = new EventSource(F.apiUrl('api/events?book=' + encodeURIComponent(book)));
+    source.onmessage = e => {
+      if (channel !== source || S.book !== book) return;
+      let data;
+      try { data = JSON.parse(e.data); } catch (_) { offline(); return; }
+      clearTimeout(watchdog);
+      watchdog = setTimeout(offline, 6500);
+      disconnected = false;
+      accept(data.record);
+      if (!S.busy && data.mtime && data.mtime !== S.pdfMtime) refresh(data.mtime);
+    };
+    source.onerror = () => {
+      if (channel !== source) return;
+      offline();
+      // EventSource retries dropped sockets itself, but closes on e.g. HTTP 401.
+      if (source.readyState === EventSource.CLOSED) {
+        retry = setTimeout(() => {
+          if (channel === source && S.book === book) watch(book, refresh);
+        }, 4000);
+      }
+    };
+  }
+  function waitForResult(id, ts) {
+    return new Promise(resolve => {
+      let timer, recovery, checking = false;
+      const entry = pending = {ts, finish(value) {
+        if (pending !== entry) return;
+        pending = null;
+        clearTimeout(timer); clearTimeout(recovery);
+        resolve(value);
+      }, async recover() {
+        if (pending !== entry || !disconnected || recovery || checking) return;
+        checking = true;
+        const st = await serverState();
+        checking = false;
+        if (id !== tryId || pending !== entry) return;
+        if (st.busy === false) accept(st.rec);
+        if (pending === entry) recovery = setTimeout(() => { recovery = null; entry.recover(); }, 1500);
+      }};
+      timer = setTimeout(() => entry.finish({error:'等待编译结果超时'}), 600000);
+      accept(latest);
+      // Only recover from a broken stream or a buffering reverse proxy.
+      if (disconnected) entry.recover();
+    });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && S.busy) F.toast('编译在后台继续，回到本页会自动刷新');
+    if (!document.hidden && pending) pending.recover();
   });
-
   // 服务端状态 + 最新一条账本记录（records[0] 最新）。
   // busy 为 null = 查不到（网络/网关抖动），调用方不断言、继续等。
   async function serverState() {
@@ -88,46 +147,16 @@
       // 编译锁按书稿独立：先看本书是否在 books 表里，老后端无表时退回全局 status
       const cp = d.compile || {};
       return { busy: !!(cp.books ? cp.books[S.book] : cp.status === 'busy'),
-               startedAt: (d.compile && d.compile.started_at) || null,
+               startedAt: (cp.books ? cp.books[S.book]?.started_at : cp.started_at) || null,
                rec: (d.records && d.records[0]) || null };
     } catch (e) {
       return { busy: null, rec: null, startedAt: null };
     }
   }
 
-  function startPoll(id, acceptedTs) {
-    stopPoll();
-    return new Promise(function (resolve) {
-      let done = false;
-      const deadline = Date.now() + WAIT_MAX_MS;
-      const finish = function (v) {
-        if (done) return;
-        done = true;
-        stopPoll();
-        resolve(v);
-      };
-      const tick = async function () {
-        if (id !== tryId) return finish({ aborted: true });
-        if (document.hidden) return;            // 后台先不查，回前台立刻补
-        if (Date.now() > deadline) return finish({ error: '等待编译结果超时' });
-        const st = await serverState();
-        if (id !== tryId) return finish({ aborted: true });
-        if (st.busy === null) return;           // 查不到，继续等
-        if (st.busy) return;                    // 还在编
-        const rec = st.rec;
-        if (!rec || (rec.ts || 0) < acceptedTs) return;   // 本轮记录尚未落地
-        finish({ ok: rec.ok === true, rec: rec });
-      };
-      pollTick = tick;
-      pollTimer = setInterval(tick, POLL_MS);
-      tick();
-    });
-  }
-
   // 编译失败 → 切到独立的「编译日志」卡（宿主顶栏随之落到日志 tab）。
   // 单开（没有 parent）时没有日志卡，只 toast 报错。
   function fail(r) {
-    stopPoll();
     S.busy = false;
     setState('err');
     const why = r.error || '编译失败';
@@ -155,21 +184,19 @@
     try {
       r = await F.post('api/compile', { book: S.book, async: true });
     } catch (e) {
-      r = { ok: false, error: e.message || String(e) };
+      r = e.status === 409 && e.detail ? e.detail : { ok: false, error: e.message || String(e) };
     }
     if (myId !== tryId) return;
 
     let acceptedTs = 0;
-    if (r && r.ok && r.accepted) {
+    if (r && ((r.ok && r.accepted) || (r.busy && r.ts))) {
       acceptedTs = r.ts || 0;
     } else {
-      // 受理失败：若服务端其实正在编（409/网关抖动），接上轮询等它结束
+      // 网关丢失受理响应时，只接管本书正在编译的任务，不能误报上次成功。
       const st = await serverState();
       if (myId !== tryId) return;
       if (st.busy) {
         acceptedTs = st.startedAt || (Date.now() / 1000 - 1);
-      } else if (st.rec && st.rec.ts) {
-        acceptedTs = st.rec.ts;           // 受理撞上刚结束的编译：认账本该条结果
       } else {
         S.busy = false;
         fail(r);
@@ -177,8 +204,8 @@
       }
     }
 
-    const res = await startPoll(myId, acceptedTs);
-    if (!res || res.aborted) return;
+    const res = await waitForResult(myId, acceptedTs);
+    if (myId !== tryId || !res || res.aborted) return;
     if (!res.ok) {
       S.busy = false;
       fail(res.rec || { error: res.error || '编译失败' });
@@ -186,17 +213,19 @@
     }
     const rec = res.rec || {};
     const elapsed = rec.elapsed != null ? rec.elapsed : 0;
-    // 轮询比较的是文件修改时间，必须与 /api/books 的值一致。
+    // 事件使用与 /api/books 相同的毫秒时间戳。
     // 兼容没有在账本中提供 mtime 的旧后端。
     if (rec.mtime) {
       S.pdfMtime = rec.mtime;
     } else {
       try {
         const books = await F.api('api/books');
+        if (myId !== tryId) return;
         const pdf = (books.find(b => b.name === S.book) || {}).pdf;
         if (pdf && pdf.mtime) S.pdfMtime = pdf.mtime;
-      } catch (e) { /* 下次轮询可重新获取实际时间 */ }
+      } catch (e) { /* 下次心跳可重新获取实际时间 */ }
     }
+    if (myId !== tryId) return;
     setState('ok');
     const btn = $('v-compile');
     if (rec.mode === 'full') {
@@ -210,10 +239,12 @@
     try {
       await F.viewer.loadPdf(false, true);   // 保持当前页码/缩放
     } finally {
-      S.busy = false;
-      F.viewer.emitState();
+      if (myId === tryId) {
+        S.busy = false;
+        F.viewer.emitState();
+      }
     }
   }
 
-  F.compile = { compile, setState, ST };
+  F.compile = { watch, stopWatch, compile, setState, ST };
 })();

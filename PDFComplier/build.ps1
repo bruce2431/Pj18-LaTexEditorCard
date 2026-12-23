@@ -9,7 +9,7 @@ $root=Split-Path $PSScriptRoot -Parent
 $tools=Join-Path $root '.tool/rust'
 $sharedRust=Join-Path (Split-Path $root -Parent) '.tools/rust'
 $rust=@($tools,$sharedRust) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'bin/cargo.exe') } | Select-Object -First 1
-$oldPath,$oldHome,$oldTarget=$env:PATH,$env:CARGO_HOME,$env:CARGO_TARGET_DIR
+$oldPath,$oldHome,$oldTarget,$oldLib=$env:PATH,$env:CARGO_HOME,$env:CARGO_TARGET_DIR,$env:PJ18_WINDOWS_LIB
 Push-Location $PSScriptRoot
 try {
     if($rust) {
@@ -22,6 +22,16 @@ try {
     $env:CARGO_TARGET_DIR=[IO.Path]::GetFullPath($TargetDir)
     $flags=@('--locked','--release')
     if($Offline){$flags+='--offline'}
+    if($rust){
+        # MinGW cannot resolve the non-ASCII registry path when linking WinRT.
+        & cargo fetch --locked --target x86_64-pc-windows-gnu $(if($Offline){'--offline'})
+        if($LASTEXITCODE){throw '缺少 Windows 绑定'}
+        $deps=Join-Path $env:CARGO_TARGET_DIR 'release/deps'
+        New-Item -ItemType Directory -Force -Path $deps | Out-Null
+        $lib=Get-Item "$env:CARGO_HOME/registry/src/*/windows_x86_64_gnu-0.52.6/lib/libwindows.0.52.0.a" | Select-Object -First 1
+        Copy-Item -LiteralPath $lib.FullName -Destination $deps -Force
+        $env:PJ18_WINDOWS_LIB=$deps
+    }
     & cargo fmt --check
     if($LASTEXITCODE){throw 'Rust 格式检查失败'}
     & cargo test @flags
@@ -57,5 +67,6 @@ try {
     Write-Output "构建完成 $binary"
 } finally {
     Pop-Location
+    $env:PJ18_WINDOWS_LIB=$oldLib
     $env:PATH,$env:CARGO_HOME,$env:CARGO_TARGET_DIR=$oldPath,$oldHome,$oldTarget
 }
